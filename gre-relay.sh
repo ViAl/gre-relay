@@ -11,6 +11,11 @@ SYSCTL_FILE=/etc/sysctl.d/99-gre-relay.conf
 RT_TABLE=4211
 RT_MARK=0x5a1
 EGRESS_KEYS='WAN|CLIENT_IF|CLIENT_NET|CHECK_CONTAINER|EGRESS[A-Z_]*'
+RU_SET=gre_relay_ru
+RU_STATE=/var/lib/gre-relay/ru.ipset
+RU_URL=https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest
+RU_SVC=/etc/systemd/system/gre-relay-ru.service
+RU_TIMER=/etc/systemd/system/gre-relay-ru.timer
 
 die() { echo "Ошибка: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -24,9 +29,11 @@ gre-relay — мост RU-вход -> GRE -> сервер AmneziaVPN [-> точ�
   bash gre-relay.sh deploy --entry RU_IP --vpn VPN_IP [--exit EXIT_IP | --no-exit]
        [--user root] [--entry-ssh-port 22] [--vpn-ssh-port 22] [--exit-ssh-port 22]
        [--ports "udp:48083 tcp:443"] [--ssh-fwd-port 2222] [--mode gre|direct]
-       [--tun-net 10.99.0.0/30] [--egress-tun-net 10.99.1.0/30] [--force] [--yes]
+       [--tun-net 10.99.0.0/30] [--egress-tun-net 10.99.1.0/30] [--block-ru | --no-block-ru]
+       [--force] [--yes]
                          настроить или обновить всю связку; без --exit точка выхода
-                         остаётся прежней, --no-exit её выключает, новый --exit меняет
+                         остаётся прежней, --no-exit её выключает, новый --exit меняет;
+                         --block-ru: клиентам VPN закрыты российские сети (без флага — как было)
   bash gre-relay.sh check --entry RU_IP --vpn VPN_IP [--exit EXIT_IP] [--user root]
                          состояние всех серверов
   Свои опции ssh (ключ, known_hosts): GRE_RELAY_SSH_OPTS="-i ~/.ssh/key" bash gre-relay.sh ...
@@ -35,6 +42,7 @@ gre-relay — мост RU-вход -> GRE -> сервер AmneziaVPN [-> точ�
   bash gre-relay.sh install [--peer VPN_IP] ...      на RU: вход + сервер AmneziaVPN
   gre-relay egress-install [--egress EXIT_IP] ...     на сервере AmneziaVPN: точка выхода
   gre-relay egress-remove [--local-only] [--yes]      выключить точку выхода
+  gre-relay ru-update                                 обновить список российских сетей (таймер — раз в неделю)
   gre-relay status                                    состояние этого сервера
   gre-relay mode gre|direct                           на RU: через GRE или простым DNAT
   gre-relay uninstall [--local-only] [--yes]          удалить (с RU — и с сервера AmneziaVPN)
@@ -105,9 +113,147 @@ tun_set() {
 
 # пропускаем GRE от своих; всё, что приходит из туннеля на сам сервер, проходит обычный файрвол хоста
 in_reset() {
-    chain_reset filter GRE_RELAY_IN INPUT
+    ipt -N GRE_RELAY_IN 2>/dev/null || true
+    ipt -F GRE_RELAY_IN
     ipt -A GRE_RELAY_IN -p gre -s "$REMOTE" -j ACCEPT
     if [ -n "$EGRESS" ]; then ipt -A GRE_RELAY_IN -p gre -s "$EGRESS" -j ACCEPT; fi
+    in_jump_place
+}
+
+# переход в GRE_RELAY_IN ставится сразу после RKN_GUARD (rkn-guard требует быть первым в INPUT), иначе первым
+in_jump_place() {
+    local rk ours n
+    rk=$(ipt -L INPUT -n --line-numbers | awk '$2 == "RKN_GUARD" {print $1; exit}')
+    ours=$(ipt -L INPUT -n --line-numbers | awk '$2 == "GRE_RELAY_IN" {print $1}')
+    n=$(wc -w <<<"$ours")
+    if [ "$n" = 1 ] && { [ -z "$rk" ] || [ "$ours" -gt "$rk" ]; }; then return 0; fi
+    if [ -n "$rk" ]; then ipt -I INPUT "$((rk + 1))" -j GRE_RELAY_IN; else ipt -I INPUT 1 -j GRE_RELAY_IN; fi
+    # старые переходы (до RKN_GUARD или лишние) удаляем по номерам с конца
+    local keep line
+    keep=$(ipt -L INPUT -n --line-numbers | awk -v r="${rk:-0}" '$2 == "GRE_RELAY_IN" && $1 > r {print $1; exit}')
+    for line in $(ipt -L INPUT -n --line-numbers | awk '$2 == "GRE_RELAY_IN" {print $1}' | sort -rn); do
+        [ "$line" = "$keep" ] || ipt -D INPUT "$line"
+    done
+}
+
+client_net() {
+    if [ -n "${CLIENT_NET:-}" ]; then echo "$CLIENT_NET"; return 0; fi
+    ip -4 route show dev "${CLIENT_IF:-amn0}" proto kernel scope link 2>/dev/null | awk '{print $1; exit}'
+}
+
+# соединения клиентов, открытые до включения блока, иначе жили бы дальше
+flush_client_flows() {
+    local net
+    net=$(client_net)
+    if [ -n "$net" ]; then conntrack -D -s "$net" >/dev/null 2>&1 || true; fi
+}
+
+# блок российских сетей для клиентов VPN: их приложения не дотягиваются до своих серверов через VPN.
+# Вторичная защита: сбой здесь не должен ронять туннели, поэтому вызывается последним и не через die.
+ru_block_apply() {
+    if [ "${BLOCK_RU:-0}" != 1 ]; then
+        chain_drop filter GRE_RELAY_RU DOCKER-USER
+        return 0
+    fi
+    if ! command -v ipset >/dev/null; then
+        warn "BLOCK_RU: нет ipset (apt-get install ipset), блок российских сетей НЕ работает"
+        return 1
+    fi
+    if ! ipset list -n "$RU_SET" >/dev/null 2>&1; then
+        if [ -s "$RU_STATE" ]; then
+            ipset restore -exist <"$RU_STATE" || { warn "BLOCK_RU: не удалось восстановить $RU_STATE"; return 1; }
+        else
+            ipset create "$RU_SET" hash:net family inet maxelem 131072 || { warn "BLOCK_RU: ipset не работает (нет модуля ядра?)"; return 1; }
+            warn "список российских сетей пуст: выполните gre-relay ru-update"
+        fi
+    fi
+    local was_on=0 f proto port
+    ipt -L GRE_RELAY_RU -n >/dev/null 2>&1 && was_on=1
+    ipt -N DOCKER-USER 2>/dev/null || true
+    ipt -C FORWARD -j DOCKER-USER 2>/dev/null || ipt -I FORWARD 1 -j DOCKER-USER
+    chain_reset filter GRE_RELAY_RU DOCKER-USER
+    ipt -A GRE_RELAY_RU -d "$REMOTE" -j RETURN
+    # DNS не трогаем: у клиента в конфиге может стоять российский резолвер, без него не будет вообще ничего
+    ipt -A GRE_RELAY_RU -p udp --dport 53 -j RETURN
+    ipt -A GRE_RELAY_RU -p tcp --dport 53 -j RETURN
+    # пакеты сервера AmneziaVPN клиенту с российским адресом после истечения conntrack выглядят как NEW
+    for f in ${VPN_PORTS:-}; do
+        IFS=: read -r proto port <<<"$f"
+        ipt -A GRE_RELAY_RU -p "$proto" --sport "$port" -j RETURN
+    done
+    ipt -A GRE_RELAY_RU -i "${CLIENT_IF:-amn0}" -p tcp -m conntrack --ctstate NEW -m set --match-set "$RU_SET" dst -j REJECT --reject-with tcp-reset
+    ipt -A GRE_RELAY_RU -i "${CLIENT_IF:-amn0}" -m conntrack --ctstate NEW -m set --match-set "$RU_SET" dst -j REJECT --reject-with icmp-admin-prohibited
+    if [ "$was_on" = 0 ]; then flush_client_flows; fi
+}
+
+ru_units_text() {
+    cat <<EOF
+[Unit]
+Description=gre-relay: обновление списка российских сетей
+After=network-online.target gre-relay.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF ru-update
+EOF
+}
+
+ru_timer_text() {
+    cat <<EOF
+[Unit]
+Description=gre-relay: еженедельное обновление списка российских сетей
+
+[Timer]
+OnCalendar=Mon *-*-* 04:20:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# скачать RIPE delegated (страна RU), проверить и атомарно заменить набор; при любой ошибке старый набор остаётся
+cmd_ru_update() {
+    load_conf
+    [ "$ROLE" = vpn ] || die "ru-update запускается на сервере AmneziaVPN"
+    [ "${BLOCK_RU:-0}" = 1 ] || die "блок российских сетей выключен (BLOCK_RU)"
+    local c tmp n cur
+    for c in ipset curl python3; do command -v "$c" >/dev/null || die "нужен $c"; done
+    tmp=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    curl -fsS --max-time 300 --retry 2 "$RU_URL" -o "$tmp/ripe" || die "не удалось скачать $RU_URL"
+    python3 - "$tmp/ripe" >"$tmp/list" <<'PY'
+import ipaddress, sys
+nets = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    f = line.strip().split("|")
+    if len(f) > 6 and f[1] == "RU" and f[2] == "ipv4" and f[6] in ("allocated", "assigned"):
+        first = ipaddress.IPv4Address(f[3])
+        nets.extend(ipaddress.summarize_address_range(first, first + int(f[4]) - 1))
+for n in ipaddress.collapse_addresses(nets):
+    print(n)
+PY
+    n=$(wc -l <"$tmp/list" | tr -d ' ')
+    cur=$(ipset list "$RU_SET" -t 2>/dev/null | awk '/Number of entries/ {print $4}' || true)
+    cur=${cur:-0}
+    [ "$n" -gt 3000 ] || die "список подозрительно мал ($n сетей), прежний набор оставлен"
+    if [ "$cur" -gt 0 ] && [ $((n * 10)) -lt $((cur * 7)) ]; then
+        die "список сократился $cur -> $n (больше чем на 30%), прежний набор оставлен"
+    fi
+    ipset list -n "$RU_SET" >/dev/null 2>&1 || ipset create "$RU_SET" hash:net family inet maxelem 131072
+    ipset create "${RU_SET}_new" hash:net family inet maxelem 131072 -exist
+    ipset flush "${RU_SET}_new"
+    sed "s/^/add ${RU_SET}_new /" "$tmp/list" | ipset restore -exist
+    ipset swap "${RU_SET}_new" "$RU_SET"
+    ipset destroy "${RU_SET}_new"
+    mkdir -p "$(dirname "$RU_STATE")"
+    ipset save "$RU_SET" >"$RU_STATE.tmp"
+    mv "$RU_STATE.tmp" "$RU_STATE"
+    if [ "$cur" = 0 ]; then flush_client_flows; fi
+    say "список российских сетей: $cur -> $n"
 }
 
 # kill switch сервера AmneziaVPN: в интернет напрямую уходят только ответы на соединения, пришедшие через DNAT.
@@ -206,6 +352,7 @@ up_vpn() {
         chain_drop mangle GRE_RELAY_MARK PREROUTING
         chain_drop nat GRE_RELAY_POST POSTROUTING
         ip route flush table "$RT_TABLE" 2>/dev/null || true
+        ru_block_apply || true
         return 0
     fi
 
@@ -223,6 +370,7 @@ up_vpn() {
     ipt -t nat -A GRE_RELAY_POST -s "$CLIENT_NET" -o "$EGRESS_TUN" -j SNAT --to-source "${EGRESS_ADDR%/*}"
     # потоки, начатые до переключения, сохранили NAT на адрес этого сервера
     conntrack -D -s "$CLIENT_NET" >/dev/null 2>&1 || true
+    ru_block_apply || true
 }
 
 up_egress() {
@@ -261,6 +409,8 @@ cmd_down() {
     if [ "${1:-}" = full ] || [ "$ROLE" != vpn ] || [ -z "$EGRESS" ]; then
         chain_drop filter GRE_RELAY_KILL DOCKER-USER
     fi
+    # блок российских сетей тоже переживает stop: Docker и клиенты продолжают работать
+    if [ "${1:-}" = full ] || [ "$ROLE" != vpn ]; then chain_drop filter GRE_RELAY_RU DOCKER-USER; fi
     chain_drop filter GRE_RELAY_IN INPUT
     rules_drop
     ip route flush table "$RT_TABLE" 2>/dev/null || true
@@ -315,6 +465,16 @@ cmd_status() {
             else
                 echo "связь с точкой выхода: НЕТ (клиенты без интернета, kill switch)"
             fi
+        fi
+        if [ "${BLOCK_RU:-0}" = 1 ] && ! ipt -L GRE_RELAY_RU -n >/dev/null 2>&1; then
+            echo "блок российских сетей: включён в $CONF, но НЕ работает (нет цепочки; см. journalctl -u gre-relay)"
+        elif [ "${BLOCK_RU:-0}" = 1 ]; then
+            local cnt rej
+            cnt=$(ipset list "$RU_SET" -t 2>/dev/null | awk '/Number of entries/ {print $4}' || true)
+            rej=$(ipt -L GRE_RELAY_RU -nvx 2>/dev/null | awk '/REJECT/ {s += $1} END {print s + 0}' || true)
+            echo "блок российских сетей: вкл, сетей в списке: ${cnt:-нет набора}, отклонено соединений: ${rej:-0}"
+        else
+            echo "блок российских сетей: выкл"
         fi
         local seen
         if seen=$(egress_ip_seen); then echo "клиентов в интернете видно с адреса: $seen"; fi
@@ -561,47 +721,62 @@ self_file() {
     echo "$f"
 }
 
-# цель, файл скрипта; конфиг — из stdin
+b64() { base64 | tr -d '\n'; }
+
+# цель, файл скрипта; конфиг — из stdin. Один и тот же установочный скрипт выполняется здесь или по SSH.
 deploy_to() {
-    local target=$1 src_file=$2 conf
+    local target=$1 src_file=$2 conf role block_ru
     conf=$(cat)
-    if [ "$target" = local ]; then
-        [ "$src_file" = "$SELF" ] || install -m 755 "$src_file" "$SELF.new"
-        [ "$src_file" = "$SELF" ] || mv "$SELF.new" "$SELF"
-        printf '%s\n' "$conf" >"$CONF.new"
-        mv "$CONF.new" "$CONF"
-        echo "net.ipv4.ip_forward=1" >"$SYSCTL_FILE"
-        unit_text >"$UNIT"
-        if grep -q '^ROLE=vpn' "$CONF"; then mkdir -p "$DROPIN_DIR"; dropin_text >"$DROPIN"; fi
-        systemctl daemon-reload
-        systemctl enable gre-relay >/dev/null 2>&1
-        systemctl reload-or-restart gre-relay || die "сервис не запустился: systemctl status gre-relay"
-        return 0
-    fi
-    local b64_self b64_conf b64_unit b64_dropin role
     role=$(sed -n 's/^ROLE=//p' <<<"$conf" | head -1)
-    b64_self=$(base64 <"$src_file" | tr -d '\n')
-    b64_conf=$(printf '%s\n' "$conf" | base64 | tr -d '\n')
-    b64_unit=$(unit_text | base64 | tr -d '\n')
-    b64_dropin=$(dropin_text | base64 | tr -d '\n')
-    rrun "$target" <<EOF || die "не удалось установить на $target: systemctl status gre-relay"
-set -eo pipefail
-echo '$b64_self' | base64 -d | tr -d '\r' >$SELF.new
+    block_ru=$(sed -n 's/^BLOCK_RU=//p' <<<"$conf" | head -1)
+    {
+        echo "set -eo pipefail"
+        # пакеты до записи конфига: с BLOCK_RU=1 и без ipset блок молча не заработал бы
+        if [ "$role" = vpn ] && [ "$block_ru" = 1 ]; then
+            cat <<'EOF'
+need=""
+for c in ipset curl python3; do command -v $c >/dev/null || need="$need $c"; done
+if [ -n "$need" ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -qq $need </dev/null >/dev/null 2>&1 || { apt-get update -qq </dev/null >/dev/null 2>&1; apt-get install -y -qq $need </dev/null >/dev/null; }
+fi
+ipset create gre_relay_probe hash:net -exist && ipset destroy gre_relay_probe || { echo "ipset не работает на этом сервере (нет модуля ядра?)" >&2; exit 1; }
+EOF
+        fi
+        cat <<EOF
+echo '$(b64 <"$src_file")' | base64 -d | tr -d '\r' >$SELF.new
 [ -s $SELF.new ]
 bash -n $SELF.new
 chmod 755 $SELF.new
 mv $SELF.new $SELF
-echo '$b64_conf' | base64 -d | tr -d '\r' >$CONF.new
+echo '$(printf '%s\n' "$conf" | b64)' | base64 -d | tr -d '\r' >$CONF.new
 grep -q '^ROLE=' $CONF.new
 mv $CONF.new $CONF
-echo '$b64_unit' | base64 -d >$UNIT
+echo '$(unit_text | b64)' | base64 -d >$UNIT
 echo net.ipv4.ip_forward=1 >$SYSCTL_FILE
-if [ "$role" = vpn ]; then mkdir -p $DROPIN_DIR; echo '$b64_dropin' | base64 -d >$DROPIN; fi
+EOF
+        if [ "$role" = vpn ]; then
+            cat <<EOF
+mkdir -p $DROPIN_DIR
+echo '$(dropin_text | b64)' | base64 -d >$DROPIN
+echo '$(ru_units_text | b64)' | base64 -d >$RU_SVC
+echo '$(ru_timer_text | b64)' | base64 -d >$RU_TIMER
+EOF
+        fi
+        cat <<EOF
 systemctl daemon-reload
 systemctl enable gre-relay >/dev/null 2>&1
 systemctl reload-or-restart gre-relay
 systemctl is-active gre-relay >/dev/null
 EOF
+        if [ "$role" = vpn ]; then
+            if [ "$block_ru" = 1 ]; then
+                echo "systemctl enable --now gre-relay-ru.timer >/dev/null 2>&1"
+            else
+                echo "systemctl disable --now gre-relay-ru.timer >/dev/null 2>&1 || true"
+            fi
+        fi
+    } | run_on "$target" || die "не удалось установить ($target): systemctl status gre-relay"
 }
 
 # цель, команда gre-relay
@@ -686,8 +861,25 @@ SSH_FWD_PORT=$SSH_FWD_PORT
 EOF
 }
 
+# BLOCK_RU_OPT: 1/0 из флагов или пусто — тогда как в текущем конфиге сервера AmneziaVPN
+plan_block_ru() {
+    B_RU=${BLOCK_RU_OPT:-$(keep_value "$PV_BASE" BLOCK_RU)}
+    B_RU=${B_RU:-0}
+    if [ "$B_RU" = 1 ] && [ -z "$PV_CNET" ]; then
+        die "блок российских сетей требует сеть контейнеров AmneziaVPN (amn0), а её на сервере нет"
+    fi
+}
+
+# после установки: первый раз заполнить список российских сетей
+ru_first_fill() {
+    [ "$B_RU" = 1 ] || return 0
+    say "обновляю список российских сетей на сервере AmneziaVPN"
+    gr_on "$1" ru-update || warn "список не обновился; блок работает по прежнему списку (если он был). Повторите: gre-relay ru-update"
+}
+
 conf_vpn_base() {
-    printf 'ROLE=vpn\nTUN=%s\nLOCAL=%s\nREMOTE=%s\nTUN_ADDR=%s/30\nMTU=%s\n' "$TUN" "$PV_SRC" "$ENTRY_PUBLIC" "$T_IP2" "$T_MTU"
+    printf 'ROLE=vpn\nTUN=%s\nLOCAL=%s\nREMOTE=%s\nTUN_ADDR=%s/30\nMTU=%s\nBLOCK_RU=%s\nVPN_PORTS="%s"\n' \
+        "$TUN" "$PV_SRC" "$ENTRY_PUBLIC" "$T_IP2" "$T_MTU" "$B_RU" "$PORTS"
 }
 
 # вход: PV_*, PX_*, EXIT_IP, VPN_SEEN (адрес VPN для EXIT), EXIT_SSH_PORT EXIT_USER, ETUN_NET
@@ -780,9 +972,11 @@ EOF
 cmd_deploy() {
     local ENTRY_IP="" VPN_IP="" EXIT_IP="" NO_EXIT=0 USER_ALL=root
     local ENTRY_SSH_PORT=22 VPN_SSH_PORT=22 EXIT_SSH_PORT=22
-    PORTS="" SSH_FWD_PORT="" MODE="" TUN_NET="" ETUN_NET="" TUN=""
+    PORTS="" SSH_FWD_PORT="" MODE="" TUN_NET="" ETUN_NET="" TUN="" BLOCK_RU_OPT=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            --block-ru) BLOCK_RU_OPT=1; shift ;;
+            --no-block-ru) BLOCK_RU_OPT=0; shift ;;
             --entry) ENTRY_IP=$2; shift 2 ;;
             --vpn) VPN_IP=$2; shift 2 ;;
             --exit) EXIT_IP=$2; shift 2 ;;
@@ -843,6 +1037,7 @@ cmd_deploy() {
     fi
 
     plan_entry
+    plan_block_ru
     [ "$EGRESS_ACTION" = set ] && plan_egress
 
     cat <<EOF
@@ -851,6 +1046,7 @@ cmd_deploy() {
   RU-вход:          $ENTRY_IP ($PE_SRC на $PE_DEV), туннель $TUN $T_IP1/30, режим $MODE, MTU $T_MTU
                     проброс: $FWD  (протокол:порт на RU:порт на сервере)
   сервер AmneziaVPN: $VPN_IP ($PV_SRC на $PV_DEV), туннель $TUN $T_IP2/30
+                    блок российских сетей для клиентов: $([ "$B_RU" = 1 ] && echo вкл || echo выкл)
 EOF
     case "$EGRESS_ACTION" in
         set) echo "  точка выхода:     $EXIT_IP, туннель $ETUN $X_IP1/30 <-> gre1 $X_IP2/30, MTU $X_MTU; клиенты из $PV_CNET выходят с её адреса, kill switch" ;;
@@ -876,6 +1072,7 @@ EOF
             keep) printf '%s\n' "$PV_KEEP" ;;
         esac
     } | deploy_to vpn "$src_file"
+    ru_first_fill vpn
     say "ставлю RU-вход $ENTRY_IP"
     conf_entry | deploy_to entry "$src_file"
 
@@ -930,9 +1127,11 @@ cmd_check() {
 
 cmd_install() {
     local VPN_SSH_PORT="" VPN_USER=""
-    VPN_IP="" PORTS="" SSH_FWD_PORT="" TUN_NET="" TUN="" MODE=""
+    VPN_IP="" PORTS="" SSH_FWD_PORT="" TUN_NET="" TUN="" MODE="" BLOCK_RU_OPT=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            --block-ru) BLOCK_RU_OPT=1; shift ;;
+            --no-block-ru) BLOCK_RU_OPT=0; shift ;;
             --peer) VPN_IP=$2; shift 2 ;;
             --peer-ssh-port) VPN_SSH_PORT=$2; shift 2 ;;
             --peer-user) VPN_USER=$2; shift 2 ;;
@@ -966,6 +1165,7 @@ cmd_install() {
     probe vpn PV
     say "сервер AmneziaVPN: $PV_SRC на $PV_DEV, контейнеры: ${PV_CONTAINERS:-нет}"
     plan_entry
+    plan_block_ru
 
     cat <<EOF
 
@@ -974,6 +1174,7 @@ cmd_install() {
   сервер AmneziaVPN: $VPN_IP ($PV_SRC на $PV_DEV), туннель $TUN $T_IP2/30
   режим:             $MODE, MTU туннеля $T_MTU
   проброс:           $FWD  (протокол:порт на RU:порт на сервере)
+  блок российских сетей для клиентов: $([ "$B_RU" = 1 ] && echo вкл || echo выкл)
 EOF
     if [ -n "$PV_KEEP" ]; then echo "  точка выхода на сервере AmneziaVPN сохраняется"; fi
     confirm "Продолжить?" || die "отменено"
@@ -983,6 +1184,7 @@ EOF
         conf_vpn_base
         if [ -n "$PV_KEEP" ]; then printf '%s\n' "$PV_KEEP"; fi
     } | deploy_to vpn "$src_file"
+    ru_first_fill vpn
     say "ставлю здесь"
     conf_entry | deploy_to local "$src_file"
     verify_entry local
@@ -1092,9 +1294,16 @@ cmd_uninstall() {
     fi
     if [ "$ROLE" = vpn ] && [ -n "$EGRESS" ]; then warn "точка выхода $EGRESS отключена; сервис на ней удалите там: gre-relay uninstall"; fi
     systemctl disable --now gre-relay >/dev/null 2>&1 || true
+    systemctl disable --now gre-relay-ru.timer >/dev/null 2>&1 || true
     cmd_down full 2>/dev/null || true
-    rm -f "$UNIT" "$CONF" "$SYSCTL_FILE" "$DROPIN"
-    rmdir "$DROPIN_DIR" 2>/dev/null || true
+    ipset destroy "$RU_SET" 2>/dev/null || true
+    ipset destroy "${RU_SET}_new" 2>/dev/null || true
+    # сохранённые наборы ipset-persistent (их пишет, например, rkn-guard) вернули бы набор после перезагрузки
+    if [ -f /etc/iptables/ipsets ] && grep -q "$RU_SET" /etc/iptables/ipsets; then
+        sed -i "/ $RU_SET\( \|_new \|\$\)/d" /etc/iptables/ipsets
+    fi
+    rm -f "$UNIT" "$CONF" "$SYSCTL_FILE" "$DROPIN" "$RU_SVC" "$RU_TIMER" "$RU_STATE"
+    rmdir "$DROPIN_DIR" "$(dirname "$RU_STATE")" 2>/dev/null || true
     # иначе правила, попавшие в сохранённый набор (netfilter-persistent), вернутся после перезагрузки
     if [ -f /etc/iptables/rules.v4 ] && grep -q GRE_RELAY /etc/iptables/rules.v4; then
         sed -i '/GRE_RELAY/d' /etc/iptables/rules.v4
@@ -1112,6 +1321,7 @@ main() {
     fi
     case "$cmd" in
         guard) cmd_guard ;;
+        ru-update) cmd_ru_update ;;
         deploy) cmd_deploy "$@" ;;
         check) cmd_check "$@" ;;
         install) cmd_install "$@" ;;
