@@ -34,6 +34,9 @@ gre-relay — мост RU-вход -> GRE -> сервер AmneziaVPN [-> точ�
                          настроить или обновить всю связку; без --exit точка выхода
                          остаётся прежней, --no-exit её выключает, новый --exit меняет;
                          --block-ru: клиентам VPN закрыты российские сети (без флага — как было)
+                         --ssh-keys-only: SSH на серверах связки только по ключу
+  bash gre-relay.sh harden-ssh --host IP [--port 22] [--user root] [--exempt IP,IP]
+                         SSH только по ключу на любом сервере (например, старой точке выхода)
   bash gre-relay.sh check --entry RU_IP --vpn VPN_IP [--exit EXIT_IP] [--user root]
                          состояние всех серверов
   Свои опции ssh (ключ, known_hosts): GRE_RELAY_SSH_OPTS="-i ~/.ssh/key" bash gre-relay.sh ...
@@ -326,6 +329,15 @@ up_entry() {
     chain_reset nat GRE_RELAY_POST POSTROUTING
     chain_reset filter GRE_RELAY_FWD FORWARD
     chain_reset mangle GRE_RELAY_MSS FORWARD
+    # TCP-пробросы (SSH для приложения AmneziaVPN) перебирают боты; за RU они все придут с одного адреса,
+    # поэтому ограничиваем новые подключения здесь, где ещё виден настоящий источник
+    for f in $FWD; do
+        IFS=: read -r proto ext dport <<<"$f"
+        [ "$proto" = tcp ] || continue
+        ipt -A GRE_RELAY_FWD -i "$WAN" -o "$out" -d "$dst" -p tcp --dport "$dport" -m conntrack --ctstate NEW \
+            -m hashlimit --hashlimit-above 10/minute --hashlimit-burst 20 --hashlimit-mode srcip \
+            --hashlimit-name "gre_relay_$dport" -j DROP
+    done
     ipt -A GRE_RELAY_FWD -i "$WAN" -o "$out" -d "$dst" -m conntrack --ctstate DNAT -j ACCEPT
     ipt -A GRE_RELAY_FWD -i "$out" -o "$WAN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     if [ "$have_tun" = 1 ]; then
@@ -647,6 +659,7 @@ ssh_connect() {
     fi
     printf -v "DEST_$name" '%s' "$user@$host"
     printf -v "SUDO_$name" '%s' ""
+    printf -v "PORT_$name" '%s' "$port"
     say "подключаюсь к $user@$host:$port"
     if have_tty; then
         ssh "${opts[@]}" "$user@$host" true </dev/tty || die "не удалось подключиться по SSH к $host"
@@ -932,7 +945,11 @@ verify_entry() {
         return 0
     fi
     warn "RU: $(grep 'связь:' <<<"$st" || echo 'нет ответа')"
-    if [ "$MODE" = gre ] && confirm "Через GRE сервер не отвечает (кто-то режет протокол 47?). Перейти в режим direct?"; then
+    [ "$MODE" = gre ] || return 0
+    # SSH сервера мог просто временно отказать (защита от перебора), поэтому без вопроса режим не меняем
+    if [ "$ASSUME_YES" = 1 ] || ! have_tty; then
+        warn "если GRE действительно режут, переключите вход: gre-relay mode direct (на RU)"
+    elif confirm "Через GRE сервер не отвечает (кто-то режет протокол 47?). Перейти в режим direct?"; then
         gr_on "$1" mode direct | grep 'связь:' || true
     fi
 }
@@ -970,13 +987,14 @@ EOF
 }
 
 cmd_deploy() {
-    local ENTRY_IP="" VPN_IP="" EXIT_IP="" NO_EXIT=0 USER_ALL=root
+    local ENTRY_IP="" VPN_IP="" EXIT_IP="" NO_EXIT=0 USER_ALL=root KEYS_ONLY=0
     local ENTRY_SSH_PORT=22 VPN_SSH_PORT=22 EXIT_SSH_PORT=22
     PORTS="" SSH_FWD_PORT="" MODE="" TUN_NET="" ETUN_NET="" TUN="" BLOCK_RU_OPT=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --block-ru) BLOCK_RU_OPT=1; shift ;;
             --no-block-ru) BLOCK_RU_OPT=0; shift ;;
+            --ssh-keys-only) KEYS_ONLY=1; shift ;;
             --entry) ENTRY_IP=$2; shift 2 ;;
             --vpn) VPN_IP=$2; shift 2 ;;
             --exit) EXIT_IP=$2; shift 2 ;;
@@ -1057,6 +1075,9 @@ EOF
     if [ "$EGRESS_ACTION" = set ] && [ -n "$OLD_EXIT" ] && [ "$OLD_EXIT" != "$EXIT_IP" ]; then
         echo "  старая точка выхода $OLD_EXIT отключается"
     fi
+    if [ "$KEYS_ONLY" = 1 ]; then
+        echo "  SSH на серверах:  только по ключу, пароли выключаются (приложение AmneziaVPN должно входить по ключу)"
+    fi
     echo "  клиенты VPN могут потерять связь на несколько секунд"
     confirm "Продолжить?" || die "отменено"
 
@@ -1090,9 +1111,65 @@ EOF
     if [ -n "$OLD_EXIT" ] && { [ "$EGRESS_ACTION" = remove ] || { [ "$EGRESS_ACTION" = set ] && [ "$OLD_EXIT" != "$EXIT_IP" ]; }; }; then
         retire_exit "$OLD_EXIT" "${OLD_EXIT_PORT:-22}" "${OLD_EXIT_USER:-root}"
     fi
+    if [ "$KEYS_ONLY" = 1 ]; then
+        say "SSH только по ключу"
+        if [ "$EGRESS_ACTION" = set ]; then ssh_harden_on exit; fi
+        ssh_harden_on vpn "$T_IP1,$ENTRY_PUBLIC"
+        ssh_harden_on entry
+    fi
     echo
     say "готово"
     print_app_help
+}
+
+# sshd только по ключу (root тоже, но без пароля); $1 — адреса через запятую, которые не наказывать
+# за неудачные входы (PerSourcePenalties): все подключения через RU-проброс приходят с одного адреса
+ssh_harden_script() {
+    cat <<EOF
+set -e
+f=/etc/ssh/sshd_config.d/00-gre-relay-hardening.conf
+mkdir -p /etc/ssh/sshd_config.d /run/sshd
+printf '%s\n' 'PermitRootLogin prohibit-password' 'PasswordAuthentication no' \
+    'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' >\$f.new
+if [ -n "$1" ] && sshd -T 2>/dev/null | grep -q '^persourcepenalties '; then
+    echo 'PerSourcePenaltyExemptList $1' >>\$f.new
+fi
+mv \$f.new \$f
+if ! sshd -t; then rm -f \$f; echo "sshd -t не прошёл, изменения отменены" >&2; exit 1; fi
+systemctl try-reload-or-restart ssh.service 2>/dev/null || systemctl try-reload-or-restart sshd.service 2>/dev/null || true
+sshd -T | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|persourcepenaltyexemptlist) ' | tr '\n' ' '
+echo
+EOF
+}
+
+# имя подключения, исключения: включить и сразу проверить, что новый вход по ключу работает
+ssh_harden_on() {
+    local name=$1 dest_var="DEST_$1" port_var="PORT_$1" out
+    out=$(ssh_harden_script "${2:-}" | rrun "$name") || die "не удалось включить вход только по ключу на ${!dest_var}"
+    say "${!dest_var}: $out"
+    # shellcheck disable=SC2086
+    ssh -o ControlPath=none -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new ${GRE_RELAY_SSH_OPTS:-} \
+        -p "${!port_var}" "${!dest_var}" true \
+        || warn "${!dest_var}: новый вход по ключу НЕ прошёл — проверьте, пока открыта текущая сессия"
+}
+
+cmd_harden_ssh() {
+    local HOST="" PORT=22 USER_=root EXEMPT=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host) HOST=$2; shift 2 ;;
+            --port) PORT=$2; shift 2 ;;
+            --user) USER_=$2; shift 2 ;;
+            --exempt) EXEMPT=$2; shift 2 ;;
+            --yes|-y) ASSUME_YES=1; shift ;;
+            *) die "неизвестный параметр: $1" ;;
+        esac
+    done
+    need_ipv4 "$HOST"
+    need_port "$PORT"
+    confirm "На $HOST вход по SSH будет только по ключу (пароли выключатся). Ваш ключ туда уже пускает?" || die "отменено"
+    ssh_connect host "$HOST" "$PORT" "$USER_"
+    ssh_harden_on host "$EXEMPT"
 }
 
 cmd_check() {
@@ -1324,6 +1401,7 @@ main() {
         ru-update) cmd_ru_update ;;
         deploy) cmd_deploy "$@" ;;
         check) cmd_check "$@" ;;
+        harden-ssh) cmd_harden_ssh "$@" ;;
         install) cmd_install "$@" ;;
         egress-install) cmd_egress_install "$@" ;;
         egress-remove) cmd_egress_remove "$@" ;;
