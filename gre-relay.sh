@@ -10,6 +10,8 @@ UNIT=/etc/systemd/system/gre-relay.service
 SYSCTL_FILE=/etc/sysctl.d/99-gre-relay.conf
 RT_TABLE=4211
 RT_MARK=0x5a1
+RT_RU=4212
+MARK_RU=0x5a2
 EGRESS_KEYS='WAN|CLIENT_IF|CLIENT_NET|CHECK_CONTAINER|EGRESS[A-Z_]*'
 RU_SET=gre_relay_ru
 RU_STATE=/var/lib/gre-relay/ru.ipset
@@ -30,7 +32,10 @@ gre-relay — мост RU-вход -> GRE -> сервер AmneziaVPN [-> точ�
        [--user root] [--entry-ssh-port 22] [--vpn-ssh-port 22] [--exit-ssh-port 22]
        [--ports "udp:48083 tcp:443"] [--ssh-fwd-port 2222] [--mode gre|direct]
        [--tun-net 10.99.0.0/30] [--egress-tun-net 10.99.1.0/30] [--block-ru | --no-block-ru]
-       [--force] [--yes]
+       [--ru-exit RU_EXIT_IP | --no-ru-exit] [--ru-exit-ssh-port 22] [--ru-tun-net 10.99.2.0/30]
+       [--ssh-keys-only] [--force] [--yes]
+                         --ru-exit: российские сети клиентов выходят через отдельный российский VPS
+                         (сервисы в РФ видят российский адрес и работают; без флага — как было)
                          настроить или обновить всю связку; без --exit точка выхода
                          остаётся прежней, --no-exit её выключает, новый --exit меняет;
                          --block-ru: клиентам VPN закрыты российские сети (без флага — как было)
@@ -68,6 +73,7 @@ load_conf() {
     MTU=${MTU:-1476}
     MODE=${MODE:-gre}
     EGRESS=${EGRESS:-}
+    RUEXIT=${RUEXIT:-}
 }
 
 # проверить конфиг до того, как трогать правила: упавший на полпути up не должен оставить дыру
@@ -76,7 +82,11 @@ check_conf() {
     case "$ROLE" in
         entry) need="WAN LOCAL PUBLIC REMOTE TUN_ADDR PEER_TUN FWD PEER_SSH_PORT SSH_FWD_PORT" ;;
         vpn) need="LOCAL REMOTE TUN_ADDR"
-            [ -z "$EGRESS" ] || need+=" WAN CLIENT_IF CLIENT_NET EGRESS_TUN EGRESS_ADDR EGRESS_PEER EGRESS_MTU" ;;
+            [ -z "$EGRESS" ] || need+=" WAN CLIENT_IF CLIENT_NET EGRESS_TUN EGRESS_ADDR EGRESS_PEER EGRESS_MTU"
+            if [ -n "$RUEXIT" ]; then
+                need+=" RUEXIT_TUN RUEXIT_ADDR RUEXIT_PEER RUEXIT_MTU"
+                [ "${BLOCK_RU:-0}" = 1 ] || die "в $CONF RUEXIT требует BLOCK_RU=1 (список российских сетей)"
+            fi ;;
         egress) need="WAN LOCAL REMOTE TUN_ADDR PEER_TUN" ;;
         *) die "неизвестная роль в $CONF: '$ROLE'" ;;
     esac
@@ -120,6 +130,7 @@ in_reset() {
     ipt -F GRE_RELAY_IN
     ipt -A GRE_RELAY_IN -p gre -s "$REMOTE" -j ACCEPT
     if [ -n "$EGRESS" ]; then ipt -A GRE_RELAY_IN -p gre -s "$EGRESS" -j ACCEPT; fi
+    if [ -n "${RUEXIT:-}" ]; then ipt -A GRE_RELAY_IN -p gre -s "$RUEXIT" -j ACCEPT; fi
     in_jump_place
 }
 
@@ -151,15 +162,9 @@ flush_client_flows() {
     if [ -n "$net" ]; then conntrack -D -s "$net" >/dev/null 2>&1 || true; fi
 }
 
-# блок российских сетей для клиентов VPN: их приложения не дотягиваются до своих серверов через VPN.
-# Вторичная защита: сбой здесь не должен ронять туннели, поэтому вызывается последним и не через die.
-ru_block_apply() {
-    if [ "${BLOCK_RU:-0}" != 1 ]; then
-        chain_drop filter GRE_RELAY_RU DOCKER-USER
-        return 0
-    fi
+ru_set_ensure() {
     if ! command -v ipset >/dev/null; then
-        warn "BLOCK_RU: нет ipset (apt-get install ipset), блок российских сетей НЕ работает"
+        warn "BLOCK_RU: нет ipset (apt-get install ipset), российские сети НЕ обрабатываются"
         return 1
     fi
     if ! ipset list -n "$RU_SET" >/dev/null 2>&1; then
@@ -170,23 +175,78 @@ ru_block_apply() {
             warn "список российских сетей пуст: выполните gre-relay ru-update"
         fi
     fi
-    local was_on=0 f proto port
+}
+
+# российские сети для клиентов VPN: без RU-выхода — отказ, с RU-выходом — отказ всему, что пытается уйти
+# к ним НЕ через туннель RU-выхода (так российские сервисы никогда не видят зарубежный адрес).
+# Вторичная защита: сбой здесь не должен ронять туннели, поэтому вызывается в конце up и не через die.
+ru_block_apply() {
+    if [ "${BLOCK_RU:-0}" != 1 ]; then
+        chain_drop filter GRE_RELAY_RU DOCKER-USER
+        return 0
+    fi
+    ru_set_ensure || return 1
+    local was_on=0 not_ru="" ifc="${CLIENT_IF:-amn0}"
+    if [ -n "${RUEXIT:-}" ]; then not_ru="! -o $RUEXIT_TUN"; fi
     ipt -L GRE_RELAY_RU -n >/dev/null 2>&1 && was_on=1
+    # цепочка заменяется одной транзакцией: при перезагрузке правил нет момента, когда она пуста
+    {
+        echo "*filter"
+        echo ":GRE_RELAY_RU - [0:0]"
+        ru_exempt_rules GRE_RELAY_RU
+        echo "-A GRE_RELAY_RU -i $ifc $not_ru -p tcp -m conntrack --ctstate NEW -m set --match-set $RU_SET dst -j REJECT --reject-with tcp-reset"
+        echo "-A GRE_RELAY_RU -i $ifc $not_ru -m conntrack --ctstate NEW -m set --match-set $RU_SET dst -j REJECT --reject-with icmp-admin-prohibited"
+        echo "COMMIT"
+    } | iptables-restore -w 10 --noflush || { warn "BLOCK_RU: не удалось применить правила"; return 1; }
     ipt -N DOCKER-USER 2>/dev/null || true
     ipt -C FORWARD -j DOCKER-USER 2>/dev/null || ipt -I FORWARD 1 -j DOCKER-USER
-    chain_reset filter GRE_RELAY_RU DOCKER-USER
-    ipt -A GRE_RELAY_RU -d "$REMOTE" -j RETURN
+    ipt -C DOCKER-USER -j GRE_RELAY_RU 2>/dev/null || ipt -I DOCKER-USER 1 -j GRE_RELAY_RU
+    if [ "$was_on" = 0 ]; then flush_client_flows; fi
+}
+
+# исключения для обеих цепочек российских сетей (запрет и пометка для RU-выхода)
+ru_exempt_rules() {
+    local f proto port
+    echo "-A $1 -d $REMOTE -j RETURN"
     # DNS не трогаем: у клиента в конфиге может стоять российский резолвер, без него не будет вообще ничего
-    ipt -A GRE_RELAY_RU -p udp --dport 53 -j RETURN
-    ipt -A GRE_RELAY_RU -p tcp --dport 53 -j RETURN
+    echo "-A $1 -p udp --dport 53 -j RETURN"
+    echo "-A $1 -p tcp --dport 53 -j RETURN"
     # пакеты сервера AmneziaVPN клиенту с российским адресом после истечения conntrack выглядят как NEW
     for f in ${VPN_PORTS:-}; do
         IFS=: read -r proto port <<<"$f"
-        ipt -A GRE_RELAY_RU -p "$proto" --sport "$port" -j RETURN
+        echo "-A $1 -p $proto --sport $port -j RETURN"
     done
-    ipt -A GRE_RELAY_RU -i "${CLIENT_IF:-amn0}" -p tcp -m conntrack --ctstate NEW -m set --match-set "$RU_SET" dst -j REJECT --reject-with tcp-reset
-    ipt -A GRE_RELAY_RU -i "${CLIENT_IF:-amn0}" -m conntrack --ctstate NEW -m set --match-set "$RU_SET" dst -j REJECT --reject-with icmp-admin-prohibited
-    if [ "$was_on" = 0 ]; then flush_client_flows; fi
+}
+
+# RU-выход: новые соединения клиентов к российским сетям метятся и уходят по таблице RT_RU в туннель
+# до российского VPS; если туннель лежит — unreachable, а не обход через EXIT или этот сервер
+ru_exit_apply() {
+    if [ -z "${RUEXIT:-}" ]; then
+        chain_drop mangle GRE_RELAY_RUMARK PREROUTING
+        ip route flush table "$RT_RU" 2>/dev/null || true
+        return 0
+    fi
+    ru_set_ensure || return 1
+    ip route replace unreachable default table "$RT_RU" metric 4000
+    if ! tun_set "$RUEXIT_TUN" "$LOCAL" "$RUEXIT" "$RUEXIT_ADDR" "$RUEXIT_MTU"; then
+        warn "RU-выход: не удалось поднять туннель $RUEXIT_TUN; российские сайты у клиентов недоступны"
+        return 1
+    fi
+    # ответы из туннеля по обратному маршруту (без метки) смотрели бы в другой туннель
+    sysctl -qw "net.ipv4.conf.$RUEXIT_TUN.rp_filter=2"
+    ip route replace default via "$RUEXIT_PEER" dev "$RUEXIT_TUN" table "$RT_RU" metric 10
+    ip rule add prio 4211 fwmark "$MARK_RU" lookup "$RT_RU"
+    # те же исключения, что в цепочке запрета (DNS, адрес входа, ответы AmneziaWG); без cnet — на загрузке amn0 ещё нет
+    {
+        echo "*mangle"
+        echo ":GRE_RELAY_RUMARK - [0:0]"
+        ru_exempt_rules GRE_RELAY_RUMARK
+        echo "-A GRE_RELAY_RUMARK -i ${CLIENT_IF:-amn0} -m conntrack ! --ctstate DNAT -m set --match-set $RU_SET dst -j MARK --set-mark $MARK_RU"
+        echo "COMMIT"
+    } | iptables-restore -w 10 --noflush || { warn "RU-выход: не удалось применить пометку"; return 1; }
+    ipt -t mangle -C PREROUTING -j GRE_RELAY_RUMARK 2>/dev/null || ipt -t mangle -I PREROUTING 1 -j GRE_RELAY_RUMARK
+    ipt -t mangle -A GRE_RELAY_MSS -o "$RUEXIT_TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt -t nat -A GRE_RELAY_POST -o "$RUEXIT_TUN" -j SNAT --to-source "${RUEXIT_ADDR%/*}"
 }
 
 ru_units_text() {
@@ -219,9 +279,12 @@ EOF
 
 # скачать RIPE delegated (страна RU), проверить и атомарно заменить набор; при любой ошибке старый набор остаётся
 cmd_ru_update() {
-    load_conf
-    [ "$ROLE" = vpn ] || die "ru-update запускается на сервере AmneziaVPN"
-    [ "${BLOCK_RU:-0}" = 1 ] || die "блок российских сетей выключен (BLOCK_RU)"
+    # --force: при установке, до записи нового конфига (список должен быть готов раньше, чем им начнут пользоваться)
+    if [ "${1:-}" != --force ]; then
+        load_conf
+        [ "$ROLE" = vpn ] || die "ru-update запускается на сервере AmneziaVPN"
+        [ "${BLOCK_RU:-0}" = 1 ] || die "блок российских сетей выключен (BLOCK_RU)"
+    fi
     local c tmp n cur
     for c in ipset curl python3; do command -v "$c" >/dev/null || die "нужен $c"; done
     tmp=$(mktemp -d)
@@ -306,8 +369,10 @@ cmd_guard() {
 }
 
 rules_drop() {
-    while ip rule del prio 4210 2>/dev/null; do :; done
-    while ip rule del prio 4211 2>/dev/null; do :; done
+    local p
+    for p in 4210 4211 4212; do
+        while ip rule del prio "$p" 2>/dev/null; do :; done
+    done
 }
 
 up_entry() {
@@ -359,30 +424,34 @@ up_vpn() {
     in_reset
     chain_reset mangle GRE_RELAY_MSS FORWARD
     ipt -t mangle -A GRE_RELAY_MSS -o "$TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    if [ -z "$EGRESS" ]; then
-        rules_drop
+    rules_drop
+    # приоритеты: 4210 ответы клиентам VPN (DNAT) — обычный маршрут; 4211 российские сети — RU-выход;
+    # 4212 всё остальное от клиентов — точка выхода
+    if [ -n "$EGRESS" ] || [ -n "$RUEXIT" ]; then
+        sysctl -qw net.ipv4.ip_forward=1
+        chain_reset mangle GRE_RELAY_MARK PREROUTING
+        ipt -t mangle -A GRE_RELAY_MARK -i "${CLIENT_IF:-amn0}" -m conntrack --ctstate DNAT -j MARK --set-mark "$RT_MARK"
+        ip rule add prio 4210 fwmark "$RT_MARK" lookup main
+        chain_reset nat GRE_RELAY_POST POSTROUTING
+    else
         chain_drop mangle GRE_RELAY_MARK PREROUTING
         chain_drop nat GRE_RELAY_POST POSTROUTING
-        ip route flush table "$RT_TABLE" 2>/dev/null || true
-        ru_block_apply || true
-        return 0
     fi
-
-    sysctl -qw net.ipv4.ip_forward=1
-    tun_set "$EGRESS_TUN" "$LOCAL" "$EGRESS" "$EGRESS_ADDR" "$EGRESS_MTU" || die "не удалось поднять туннель $EGRESS_TUN до точки выхода"
-    ip route replace default via "$EGRESS_PEER" dev "$EGRESS_TUN" table "$RT_TABLE" metric 10
-    ip route replace unreachable default table "$RT_TABLE" metric 4000
-    rules_drop
-    ip rule add prio 4210 fwmark "$RT_MARK" lookup main
-    ip rule add prio 4211 from "$CLIENT_NET" lookup "$RT_TABLE"
-    chain_reset mangle GRE_RELAY_MARK PREROUTING
-    ipt -t mangle -A GRE_RELAY_MARK -i "$CLIENT_IF" -m conntrack --ctstate DNAT -j MARK --set-mark "$RT_MARK"
-    ipt -t mangle -A GRE_RELAY_MSS -o "$EGRESS_TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    chain_reset nat GRE_RELAY_POST POSTROUTING
-    ipt -t nat -A GRE_RELAY_POST -s "$CLIENT_NET" -o "$EGRESS_TUN" -j SNAT --to-source "${EGRESS_ADDR%/*}"
-    # потоки, начатые до переключения, сохранили NAT на адрес этого сервера
-    conntrack -D -s "$CLIENT_NET" >/dev/null 2>&1 || true
+    if [ -n "$EGRESS" ]; then
+        tun_set "$EGRESS_TUN" "$LOCAL" "$EGRESS" "$EGRESS_ADDR" "$EGRESS_MTU" || die "не удалось поднять туннель $EGRESS_TUN до точки выхода"
+        sysctl -qw "net.ipv4.conf.$EGRESS_TUN.rp_filter=2"
+        ip route replace default via "$EGRESS_PEER" dev "$EGRESS_TUN" table "$RT_TABLE" metric 10
+        ip route replace unreachable default table "$RT_TABLE" metric 4000
+        ip rule add prio 4212 from "$CLIENT_NET" lookup "$RT_TABLE"
+        ipt -t mangle -A GRE_RELAY_MSS -o "$EGRESS_TUN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+        ipt -t nat -A GRE_RELAY_POST -s "$CLIENT_NET" -o "$EGRESS_TUN" -j SNAT --to-source "${EGRESS_ADDR%/*}"
+        # потоки, начатые до переключения, сохранили NAT на адрес этого сервера
+        conntrack -D -s "$CLIENT_NET" >/dev/null 2>&1 || true
+    else
+        ip route flush table "$RT_TABLE" 2>/dev/null || true
+    fi
     ru_block_apply || true
+    ru_exit_apply || true
 }
 
 up_egress() {
@@ -418,6 +487,7 @@ cmd_down() {
     chain_drop filter GRE_RELAY_FWD FORWARD
     chain_drop mangle GRE_RELAY_MSS FORWARD
     chain_drop mangle GRE_RELAY_MARK PREROUTING
+    chain_drop mangle GRE_RELAY_RUMARK PREROUTING
     if [ "${1:-}" = full ] || [ "$ROLE" != vpn ] || [ -z "$EGRESS" ]; then
         chain_drop filter GRE_RELAY_KILL DOCKER-USER
     fi
@@ -426,8 +496,10 @@ cmd_down() {
     chain_drop filter GRE_RELAY_IN INPUT
     rules_drop
     ip route flush table "$RT_TABLE" 2>/dev/null || true
+    ip route flush table "$RT_RU" 2>/dev/null || true
     ip link del "$TUN" 2>/dev/null || true
     if [ -n "${EGRESS_TUN:-}" ]; then ip link del "$EGRESS_TUN" 2>/dev/null || true; fi
+    if [ -n "${RUEXIT_TUN:-}" ]; then ip link del "$RUEXIT_TUN" 2>/dev/null || true; fi
 }
 
 probe_ssh() {
@@ -487,6 +559,16 @@ cmd_status() {
             echo "блок российских сетей: вкл, сетей в списке: ${cnt:-нет набора}, отклонено соединений: ${rej:-0}"
         else
             echo "блок российских сетей: выкл"
+        fi
+        if [ -n "$RUEXIT" ]; then
+            local ru_pk
+            ru_pk=$(ipt -t nat -L GRE_RELAY_POST -nvx 2>/dev/null | awk -v t="$RUEXIT_TUN" '$7 == t {print $1; exit}' || true)
+            echo "RU-выход: $RUEXIT через $RUEXIT_TUN ($RUEXIT_ADDR); российские сети уходят туда, соединений с последнего запуска: ${ru_pk:-0}"
+            if probe_ssh "$RUEXIT_PEER" "${RUEXIT_SSH_PORT:-22}"; then
+                echo "связь с RU-выходом: есть"
+            else
+                echo "связь с RU-выходом: НЕТ (российские сайты у клиентов не открываются)"
+            fi
         fi
         local seen
         if seen=$(egress_ip_seen); then echo "клиентов в интернете видно с адреса: $seen"; fi
@@ -629,7 +711,8 @@ probe_body() {
     if [ -r /etc/gre-relay.conf ]; then
         echo "role=$(sed -n 's/^ROLE=//p' /etc/gre-relay.conf)"
         grep -E '^(WAN|CLIENT_IF|CLIENT_NET|CHECK_CONTAINER|EGRESS[A-Z_]*)=' /etc/gre-relay.conf | sed 's/^/keep=/'
-        sed '/^#/d; /^$/d' /etc/gre-relay.conf | grep -vE '^(WAN|CLIENT_IF|CLIENT_NET|CHECK_CONTAINER|EGRESS[A-Z_]*)=' | sed 's/^/base=/'
+        grep -E '^RUEXIT[A-Z_]*=' /etc/gre-relay.conf | sed 's/^/rukeep=/'
+        sed '/^#/d; /^$/d' /etc/gre-relay.conf | grep -vE '^(WAN|CLIENT_IF|CLIENT_NET|CHECK_CONTAINER|EGRESS[A-Z_]*|RUEXIT[A-Z_]*)=' | sed 's/^/base=/'
     fi
     return 0
 }
@@ -699,6 +782,7 @@ probe() {
         printf -v "${p}_${k^^}" '%s' "$(sed -n "s/^$k=//p" <<<"$out" | head -1)"
     done
     printf -v "${p}_KEEP" '%s' "$(sed -n 's/^keep=//p' <<<"$out")"
+    printf -v "${p}_RUKEEP" '%s' "$(sed -n 's/^rukeep=//p' <<<"$out")"
     printf -v "${p}_BASE" '%s' "$(sed -n 's/^base=//p' <<<"$out")"
     local src_var="${p}_SRC"
     [ -n "${!src_var}" ] || die "не удалось определить внешний адрес сервера ($target)"
@@ -762,6 +846,12 @@ echo '$(b64 <"$src_file")' | base64 -d | tr -d '\r' >$SELF.new
 bash -n $SELF.new
 chmod 755 $SELF.new
 mv $SELF.new $SELF
+EOF
+        if [ "$role" = vpn ] && [ "$block_ru" = 1 ]; then
+            # список — до нового конфига: с пустым набором российский трафик прошёл бы мимо RU-выхода и запрета
+            echo "[ -s $RU_STATE ] || $SELF ru-update --force"
+        fi
+        cat <<EOF
 echo '$(printf '%s\n' "$conf" | b64)' | base64 -d | tr -d '\r' >$CONF.new
 grep -q '^ROLE=' $CONF.new
 mv $CONF.new $CONF
@@ -934,6 +1024,41 @@ EGRESS_USER=$EXIT_USER
 EOF
 }
 
+# RU-выход — тот же сервер роли egress, но на российском VPS; к нему идут только российские сети клиентов.
+# вход: PV_*, PR_*, RUX_IP, VPN_IP, RUX_SSH_PORT RUX_USER, RTUN_NET
+plan_ruexit() {
+    [ -n "$PV_CNET" ] || die "на сервере AmneziaVPN нет сети amn0 (контейнеров AmneziaVPN) — RU-выход не нужен"
+    [ "$PR_GRE" = yes ] || die "на $RUX_IP нет модуля ip_gre"
+    [ "$PV_GRE" = yes ] || die "на сервере AmneziaVPN нет модуля ip_gre"
+    [ -z "${PR_CONTAINERS// /}" ] || warn "на $RUX_IP есть контейнеры AmneziaVPN ($PR_CONTAINERS) — точно это RU-выход?"
+    RTUN=gre3
+    local b_addr
+    b_addr=$(keep_value "$PV_RUKEEP" RUEXIT_ADDR)
+    if [ -z "${RTUN_NET:-}" ] && [ -n "$b_addr" ]; then RTUN_NET=$(net_of "$b_addr" || true); fi
+    RTUN_NET=${RTUN_NET:-10.99.2.0/30}
+    read -r R_IP1 R_IP2 <<<"$(tun_pair "$RTUN_NET")"
+    addrs_have "$PV_ADDRS" "$RTUN" "$R_IP1" "$R_IP2" && die "адрес $R_IP1 или $R_IP2 уже занят на сервере AmneziaVPN, выберите другой --ru-tun-net"
+    addrs_have "$PR_ADDRS" gre1 "$R_IP1" "$R_IP2" && die "адрес $R_IP1 или $R_IP2 уже занят на $RUX_IP, выберите другой --ru-tun-net"
+    R_MTU=$(min_mtu "$PV_MTU" "$PR_MTU")
+}
+
+conf_ruexit() {
+    printf 'ROLE=egress\nTUN=gre1\nWAN=%s\nLOCAL=%s\nREMOTE=%s\nTUN_ADDR=%s/30\nPEER_TUN=%s\nMTU=%s\n' \
+        "$PR_DEV" "$PR_SRC" "$VPN_SEEN" "$R_IP2" "$R_IP1" "$R_MTU"
+}
+
+conf_vpn_ruexit() {
+    cat <<EOF
+RUEXIT=$RUX_IP
+RUEXIT_TUN=$RTUN
+RUEXIT_ADDR=$R_IP1/30
+RUEXIT_PEER=$R_IP2
+RUEXIT_MTU=$R_MTU
+RUEXIT_SSH_PORT=$RUX_SSH_PORT
+RUEXIT_USER=$RUX_USER
+EOF
+}
+
 keep_value() { sed -n "s/^$2=//p" <<<"$1" | head -1; }
 
 # после установки: проверить вход и при необходимости перейти в direct
@@ -957,7 +1082,7 @@ verify_entry() {
 verify_vpn() {
     local st
     st=$(gr_on "$1" status 2>&1 || true)
-    grep -E 'точка выхода|связь с точкой|видно с адреса' <<<"$st" | sed 's/^/    /' || true
+    grep -E 'точка выхода|связь с точкой|видно с адреса|RU-выход|связь с RU' <<<"$st" | sed 's/^/    /' || true
     # $2 — допустимые адреса через |, например "внешний IP|адрес за NAT"
     if [ -n "${2:-}" ] && ! grep -qE "видно с адреса: ($2)$" <<<"$st"; then
         warn "клиенты видны не с адреса точки выхода (${2//|/ или }) — проверьте: gre-relay status на сервере AmneziaVPN"
@@ -987,11 +1112,15 @@ EOF
 }
 
 cmd_deploy() {
-    local ENTRY_IP="" VPN_IP="" EXIT_IP="" NO_EXIT=0 USER_ALL=root KEYS_ONLY=0
-    local ENTRY_SSH_PORT=22 VPN_SSH_PORT=22 EXIT_SSH_PORT=22
-    PORTS="" SSH_FWD_PORT="" MODE="" TUN_NET="" ETUN_NET="" TUN="" BLOCK_RU_OPT=""
+    local ENTRY_IP="" VPN_IP="" EXIT_IP="" NO_EXIT=0 USER_ALL=root KEYS_ONLY=0 RUX_IP="" NO_RUX=0
+    local ENTRY_SSH_PORT=22 VPN_SSH_PORT=22 EXIT_SSH_PORT=22 RUX_SSH_PORT=22
+    PORTS="" SSH_FWD_PORT="" MODE="" TUN_NET="" ETUN_NET="" RTUN_NET="" TUN="" BLOCK_RU_OPT=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            --ru-exit) RUX_IP=$2; shift 2 ;;
+            --no-ru-exit) NO_RUX=1; shift ;;
+            --ru-exit-ssh-port) RUX_SSH_PORT=$2; shift 2 ;;
+            --ru-tun-net) RTUN_NET=$2; shift 2 ;;
             --block-ru) BLOCK_RU_OPT=1; shift ;;
             --no-block-ru) BLOCK_RU_OPT=0; shift ;;
             --ssh-keys-only) KEYS_ONLY=1; shift ;;
@@ -1027,9 +1156,16 @@ cmd_deploy() {
     fi
     [ -z "$EXIT_IP" ] || need_ipv4 "$EXIT_IP"
     [ -z "$EXIT_IP" ] || [ "$NO_EXIT" = 0 ] || die "--exit и --no-exit вместе не имеют смысла"
-    need_port "$ENTRY_SSH_PORT"; need_port "$VPN_SSH_PORT"; need_port "$EXIT_SSH_PORT"
+    need_port "$ENTRY_SSH_PORT"; need_port "$VPN_SSH_PORT"; need_port "$EXIT_SSH_PORT"; need_port "$RUX_SSH_PORT"
     [ "$ENTRY_IP" != "$VPN_IP" ] && [ "$EXIT_IP" != "$VPN_IP" ] && [ "$EXIT_IP" != "$ENTRY_IP" ] || die "адреса серверов должны различаться"
-    local VPN_USER=$USER_ALL EXIT_USER=$USER_ALL
+    [ -z "$RUX_IP" ] || need_ipv4 "$RUX_IP"
+    [ -z "$RUX_IP" ] || [ "$NO_RUX" = 0 ] || die "--ru-exit и --no-ru-exit вместе не имеют смысла"
+    if [ -n "$RUX_IP" ]; then
+        # RU-выход отдельно от входа: если его адрес «засветят» и заблокируют, вход у клиентов останется
+        for ip in "$ENTRY_IP" "$VPN_IP" "$EXIT_IP"; do [ "$RUX_IP" != "$ip" ] || die "RU-выход должен быть отдельным сервером"; done
+    fi
+    [ -z "$EXIT_IP" ] || [ "$EXIT_IP" != "$RUX_IP" ] || die "точка выхода и RU-выход должны быть разными серверами"
+    local VPN_USER=$USER_ALL EXIT_USER=$USER_ALL RUX_USER=$USER_ALL ip
     ENTRY_PUBLIC=$ENTRY_IP
     VPN_SEEN=$VPN_IP
 
@@ -1054,9 +1190,31 @@ cmd_deploy() {
         EGRESS_ACTION=keep
     fi
 
+    local OLD_RUX OLD_RUX_PORT OLD_RUX_USER RU_ACTION=none
+    OLD_RUX=$(keep_value "$PV_RUKEEP" RUEXIT)
+    OLD_RUX_PORT=$(keep_value "$PV_RUKEEP" RUEXIT_SSH_PORT)
+    OLD_RUX_USER=$(keep_value "$PV_RUKEEP" RUEXIT_USER)
+    if [ -n "$RUX_IP" ] && [ "$RUX_IP" = "$OLD_EXIT" ]; then die "$RUX_IP сейчас точка выхода — RU-выходом он быть не может"; fi
+    if [ -n "$EXIT_IP" ] && [ "$EXIT_IP" = "$OLD_RUX" ]; then die "$EXIT_IP сейчас RU-выход — точкой выхода он быть не может"; fi
+    if [ -n "$RUX_IP" ]; then
+        RU_ACTION="set"
+        ssh_connect rux "$RUX_IP" "$RUX_SSH_PORT" "$RUX_USER"
+        probe rux PR
+        say "RU-выход: $PR_SRC на $PR_DEV"
+    elif [ "$NO_RUX" = 1 ]; then
+        [ -n "$OLD_RUX" ] && RU_ACTION=remove
+    elif [ -n "$OLD_RUX" ]; then
+        RU_ACTION=keep
+    fi
+
     plan_entry
     plan_block_ru
+    if [ "$RU_ACTION" = set ] || [ "$RU_ACTION" = keep ]; then
+        [ "${BLOCK_RU_OPT:-}" != 0 ] || die "RU-выход работает на списке российских сетей: --no-block-ru вместе с ним нельзя (выключите его: --no-ru-exit)"
+        B_RU=1
+    fi
     [ "$EGRESS_ACTION" = set ] && plan_egress
+    [ "$RU_ACTION" = set ] && plan_ruexit
 
     cat <<EOF
 
@@ -1075,6 +1233,14 @@ EOF
     if [ "$EGRESS_ACTION" = set ] && [ -n "$OLD_EXIT" ] && [ "$OLD_EXIT" != "$EXIT_IP" ]; then
         echo "  старая точка выхода $OLD_EXIT отключается"
     fi
+    case "$RU_ACTION" in
+        set) echo "  RU-выход:         $RUX_IP, туннель $RTUN $R_IP1/30 <-> gre1 $R_IP2/30, MTU $R_MTU; российские сети клиентов выходят с его адреса" ;;
+        keep) echo "  RU-выход:         остаётся $OLD_RUX" ;;
+        remove) echo "  RU-выход:         $OLD_RUX ОТКЛЮЧАЕТСЯ, российские сети клиентам будут $([ "$B_RU" = 1 ] && echo закрыты || echo открыты через точку выхода)" ;;
+    esac
+    if [ "$RU_ACTION" = set ] && [ -n "$OLD_RUX" ] && [ "$OLD_RUX" != "$RUX_IP" ]; then
+        echo "  старый RU-выход $OLD_RUX отключается"
+    fi
     if [ "$KEYS_ONLY" = 1 ]; then
         echo "  SSH на серверах:  только по ключу, пароли выключаются (приложение AmneziaVPN должно входить по ключу)"
     fi
@@ -1085,6 +1251,10 @@ EOF
         say "ставлю точку выхода $EXIT_IP"
         conf_egress | deploy_to exit "$src_file"
     fi
+    if [ "$RU_ACTION" = set ]; then
+        say "ставлю RU-выход $RUX_IP"
+        conf_ruexit | deploy_to rux "$src_file"
+    fi
     say "ставлю сервер AmneziaVPN $VPN_IP"
     {
         conf_vpn_base
@@ -1092,15 +1262,23 @@ EOF
             set) conf_vpn_egress ;;
             keep) printf '%s\n' "$PV_KEEP" ;;
         esac
+        case "$RU_ACTION" in
+            set) conf_vpn_ruexit ;;
+            keep) printf '%s\n' "$PV_RUKEEP" ;;
+        esac
     } | deploy_to vpn "$src_file"
     ru_first_fill vpn
     say "ставлю RU-вход $ENTRY_IP"
     conf_entry | deploy_to entry "$src_file"
 
-    local old_etun
+    local old_etun old_rtun
     old_etun=$(keep_value "$PV_KEEP" EGRESS_TUN)
     if [ "$EGRESS_ACTION" = remove ] && [ -n "$old_etun" ]; then
         echo "ip link del $old_etun 2>/dev/null || true" | rrun vpn
+    fi
+    old_rtun=$(keep_value "$PV_RUKEEP" RUEXIT_TUN)
+    if [ "$RU_ACTION" = remove ] && [ -n "$old_rtun" ]; then
+        echo "ip link del $old_rtun 2>/dev/null || true" | rrun vpn
     fi
     verify_entry entry
     case "$EGRESS_ACTION" in
@@ -1111,9 +1289,13 @@ EOF
     if [ -n "$OLD_EXIT" ] && { [ "$EGRESS_ACTION" = remove ] || { [ "$EGRESS_ACTION" = set ] && [ "$OLD_EXIT" != "$EXIT_IP" ]; }; }; then
         retire_exit "$OLD_EXIT" "${OLD_EXIT_PORT:-22}" "${OLD_EXIT_USER:-root}"
     fi
+    if [ -n "$OLD_RUX" ] && { [ "$RU_ACTION" = remove ] || { [ "$RU_ACTION" = set ] && [ "$OLD_RUX" != "$RUX_IP" ]; }; }; then
+        retire_exit "$OLD_RUX" "${OLD_RUX_PORT:-22}" "${OLD_RUX_USER:-root}"
+    fi
     if [ "$KEYS_ONLY" = 1 ]; then
         say "SSH только по ключу"
         if [ "$EGRESS_ACTION" = set ]; then ssh_harden_on exit; fi
+        if [ "$RU_ACTION" = set ]; then ssh_harden_on rux; fi
         ssh_harden_on vpn "$T_IP1,$ENTRY_PUBLIC"
         ssh_harden_on entry
     fi
@@ -1243,6 +1425,10 @@ cmd_install() {
     say "сервер AmneziaVPN: $PV_SRC на $PV_DEV, контейнеры: ${PV_CONTAINERS:-нет}"
     plan_entry
     plan_block_ru
+    if [ -n "$PV_RUKEEP" ]; then
+        [ "${BLOCK_RU_OPT:-}" != 0 ] || die "на сервере AmneziaVPN настроен RU-выход, ему нужен список российских сетей: --no-block-ru нельзя"
+        B_RU=1
+    fi
 
     cat <<EOF
 
@@ -1254,12 +1440,14 @@ cmd_install() {
   блок российских сетей для клиентов: $([ "$B_RU" = 1 ] && echo вкл || echo выкл)
 EOF
     if [ -n "$PV_KEEP" ]; then echo "  точка выхода на сервере AmneziaVPN сохраняется"; fi
+    if [ -n "$PV_RUKEEP" ]; then echo "  RU-выход на сервере AmneziaVPN сохраняется"; fi
     confirm "Продолжить?" || die "отменено"
 
     say "ставлю на $VPN_IP"
     {
         conf_vpn_base
         if [ -n "$PV_KEEP" ]; then printf '%s\n' "$PV_KEEP"; fi
+        if [ -n "$PV_RUKEEP" ]; then printf '%s\n' "$PV_RUKEEP"; fi
     } | deploy_to vpn "$src_file"
     ru_first_fill vpn
     say "ставлю здесь"
@@ -1370,6 +1558,7 @@ cmd_uninstall() {
         confirm "Удалить gre-relay на этом сервере?" || die "отменено"
     fi
     if [ "$ROLE" = vpn ] && [ -n "$EGRESS" ]; then warn "точка выхода $EGRESS отключена; сервис на ней удалите там: gre-relay uninstall"; fi
+    if [ "$ROLE" = vpn ] && [ -n "$RUEXIT" ]; then warn "RU-выход $RUEXIT отключён; сервис на нём удалите там: gre-relay uninstall"; fi
     systemctl disable --now gre-relay >/dev/null 2>&1 || true
     systemctl disable --now gre-relay-ru.timer >/dev/null 2>&1 || true
     cmd_down full 2>/dev/null || true
@@ -1398,7 +1587,7 @@ main() {
     fi
     case "$cmd" in
         guard) cmd_guard ;;
-        ru-update) cmd_ru_update ;;
+        ru-update) cmd_ru_update "$@" ;;
         deploy) cmd_deploy "$@" ;;
         check) cmd_check "$@" ;;
         harden-ssh) cmd_harden_ssh "$@" ;;
