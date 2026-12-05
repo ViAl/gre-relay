@@ -238,6 +238,8 @@ bash gre-relay.sh deploy --entry RU_IP --vpn VPN_IP --ru-exit RU_EXIT_IP
 
   Kill switch остаётся и при `systemctl stop gre-relay` (Docker ведь продолжает работать), и при сбое запуска. Docker без него не стартует. Снимают kill switch только `egress-remove`, `deploy --no-exit` и `uninstall`.
 
+Правила `ip rule` (приоритеты 4210–4212) systemd-networkd по умолчанию удаляет при каждом своём перезапуске, например при автообновлении пакетов. Поэтому `deploy` кладёт `/etc/systemd/networkd.conf.d/gre-relay.conf` с `ManageForeignRoutingPolicyRules=no`.
+
 ### EXIT
 
 - Принимает из туннеля только адрес `10.99.1.1` и делает SNAT на свой внешний адрес.
@@ -246,7 +248,7 @@ bash gre-relay.sh deploy --entry RU_IP --vpn VPN_IP --ru-exit RU_EXIT_IP
 ## Если что-то сломалось
 
 - **Клиенты не подключаются.** Выполните `check`. Если на RU написано «SSH сервера … НЕ отвечает», значит, GRE между RU и сервером AmneziaVPN режут: `gre-relay mode direct` на RU (или `deploy --mode direct`).
-- **Подключаются, но нет интернета.** Смотрите на сервере AmneziaVPN строку «связь с точкой выхода». Если её нет, сработал kill switch: EXIT недоступен. Почините EXIT, поставьте новый (`deploy --exit НОВЫЙ_IP`) или временно выключите его (`deploy --no-exit`).
+- **Подключаются, но нет интернета.** Смотрите на сервере AmneziaVPN строку «связь с точкой выхода». Если её нет, сработал kill switch: EXIT недоступен. Почините EXIT, поставьте новый (`deploy --exit НОВЫЙ_IP`) или временно выключите его (`deploy --no-exit`). Если написано «правила маршрутизации: НЕТ», выполните на сервере AmneziaVPN `gre-relay up`, а потом с ноутбука `deploy`.
 - **Заблокировали сервер AmneziaVPN.** Конфиги клиентов привязаны к его ключам. Они лежат в контейнере `amnezia-awg2` в `/opt/amnezia/awg/` (пять файлов) и хранятся в слое контейнера, а не на томе. Сделайте копию заранее: с ней можно поднять новый сервер с теми же ключами, и конфиги клиентов останутся прежними.
 
 ## Ограничения

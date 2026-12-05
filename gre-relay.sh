@@ -62,6 +62,8 @@ EOF
 
 DROPIN_DIR=/etc/systemd/system/docker.service.d
 DROPIN=$DROPIN_DIR/gre-relay.conf
+NETWORKD_DIR=/etc/systemd/networkd.conf.d
+NETWORKD_DROPIN=$NETWORKD_DIR/gre-relay.conf
 
 load_conf() {
     [ -r "$CONF" ] || die "нет $CONF, сначала настройте связку"
@@ -359,6 +361,11 @@ ExecStartPre=/bin/sh -c '[ ! -x $SELF ] || $SELF guard'
 EOF
 }
 
+# systemd-networkd при каждом старте (обновление пакетов) удаляет чужие ip rule — клиенты остаются без интернета
+networkd_text() {
+    printf '%s\n' '[Network]' 'ManageForeignRoutingPolicyRules=no'
+}
+
 # вызывается docker.service перед стартом: нет kill switch — нет Docker
 cmd_guard() {
     [ -r "$CONF" ] || exit 0
@@ -568,6 +575,18 @@ cmd_status() {
                 echo "связь с RU-выходом: есть"
             else
                 echo "связь с RU-выходом: НЕТ (российские сайты у клиентов не открываются)"
+            fi
+        fi
+        if [ -n "$EGRESS" ] || [ -n "$RUEXIT" ]; then
+            local p miss="" rules
+            rules=$(ip rule)
+            for p in 4210 ${EGRESS:+4212} ${RUEXIT:+4211}; do
+                grep -q "^$p:" <<<"$rules" || miss="$miss $p"
+            done
+            if [ -n "$miss" ]; then
+                echo "правила маршрутизации: НЕТ (prio$miss) — клиенты без интернета, исправит: gre-relay up"
+            else
+                echo "правила маршрутизации: на месте"
             fi
         fi
         local seen
@@ -862,6 +881,8 @@ EOF
             cat <<EOF
 mkdir -p $DROPIN_DIR
 echo '$(dropin_text | b64)' | base64 -d >$DROPIN
+mkdir -p $NETWORKD_DIR
+echo '$(networkd_text | b64)' | base64 -d >$NETWORKD_DROPIN
 echo '$(ru_units_text | b64)' | base64 -d >$RU_SVC
 echo '$(ru_timer_text | b64)' | base64 -d >$RU_TIMER
 EOF
@@ -1082,7 +1103,8 @@ verify_entry() {
 verify_vpn() {
     local st
     st=$(gr_on "$1" status 2>&1 || true)
-    grep -E 'точка выхода|связь с точкой|видно с адреса|RU-выход|связь с RU' <<<"$st" | sed 's/^/    /' || true
+    grep -E 'точка выхода|связь с точкой|правила маршрутизации|видно с адреса|RU-выход|связь с RU' <<<"$st" | sed 's/^/    /' || true
+    if grep -q 'правила маршрутизации: НЕТ' <<<"$st"; then warn "на сервере AmneziaVPN нет правил маршрутизации: клиенты без интернета"; fi
     # $2 — допустимые адреса через |, например "внешний IP|адрес за NAT"
     if [ -n "${2:-}" ] && ! grep -qE "видно с адреса: ($2)$" <<<"$st"; then
         warn "клиенты видны не с адреса точки выхода (${2//|/ или }) — проверьте: gre-relay status на сервере AmneziaVPN"
@@ -1568,8 +1590,8 @@ cmd_uninstall() {
     if [ -f /etc/iptables/ipsets ] && grep -q "$RU_SET" /etc/iptables/ipsets; then
         sed -i "/ $RU_SET\( \|_new \|\$\)/d" /etc/iptables/ipsets
     fi
-    rm -f "$UNIT" "$CONF" "$SYSCTL_FILE" "$DROPIN" "$RU_SVC" "$RU_TIMER" "$RU_STATE"
-    rmdir "$DROPIN_DIR" "$(dirname "$RU_STATE")" 2>/dev/null || true
+    rm -f "$UNIT" "$CONF" "$SYSCTL_FILE" "$DROPIN" "$NETWORKD_DROPIN" "$RU_SVC" "$RU_TIMER" "$RU_STATE"
+    rmdir "$DROPIN_DIR" "$NETWORKD_DIR" "$(dirname "$RU_STATE")" 2>/dev/null || true
     # иначе правила, попавшие в сохранённый набор (netfilter-persistent), вернутся после перезагрузки
     if [ -f /etc/iptables/rules.v4 ] && grep -q GRE_RELAY /etc/iptables/rules.v4; then
         sed -i '/GRE_RELAY/d' /etc/iptables/rules.v4
